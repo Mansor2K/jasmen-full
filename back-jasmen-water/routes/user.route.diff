@@ -1,0 +1,11 @@
+--- /tmp/route_user.orig.js	2026-11-25 02:17:32.572900335 +0000
++++ back-jasmen-water/routes/user.js	2026-11-25 02:17:32.616122733 +0000
+@@ -9,7 +9,7 @@
+ router.get("/GetOneUser2/:id", verfiyUser, getOneUser2);
+ router.get("/GetOneUser/:id", verfiyUser, getOneUser);
+ 
+-router.patch("/UpdateUser/:id", updateUser);
++router.patch("/UpdateUser/:id", verfiyAdmin, updateUser);
+ 
+ router.delete("/DeleteAllUsers", verfiyAdmin, deleteAllUser);
+ router.delete("/DeleteOneUser/:id", verfiyAdmin, deleteOneUser);

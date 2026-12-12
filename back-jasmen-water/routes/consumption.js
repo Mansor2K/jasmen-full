@@ -24,6 +24,7 @@ const {
   getPumpHealthMonitoring,
   getPumpOperationOptimization
 } = require('../controller/consumption');
+const { getLeakPrediction, retryLeakPrediction } = require('../controller/leak');
 const router = express.Router();
 const { verfiyAdmin, verfiyUser } = require('../utils/verfy_user_token/verfy');
 
@@ -55,5 +56,9 @@ router.get("/GetLeakDetectionAnalysis/:userId", verfiyUser, getLeakDetectionAnal
 router.get("/GetPumpCycleAnalysis/:userId", verfiyUser, getPumpCycleAnalysis);
 router.get("/GetPumpHealthMonitoring/:userId", verfiyUser, getPumpHealthMonitoring);
 router.get("/GetPumpOperationOptimization/:userId", verfiyUser, getPumpOperationOptimization);
+
+// AI leak classifier (Python service) - results are produced by the midnight job
+router.get("/GetLeakPrediction/:userId", verfiyUser, getLeakPrediction);
+router.post("/RetryLeakPrediction/:userId", verfiyAdmin, retryLeakPrediction);
 
 module.exports = router;

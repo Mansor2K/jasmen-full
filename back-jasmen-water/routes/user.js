@@ -9,7 +9,7 @@ router.get("/GetAllUser", verfiyAdmin, getAllUsers);
 router.get("/GetOneUser2/:id", verfiyUser, getOneUser2);
 router.get("/GetOneUser/:id", verfiyUser, getOneUser);
 
-router.patch("/UpdateUser/:id", updateUser);
+router.patch("/UpdateUser/:id", verfiyAdmin, updateUser);
 
 router.delete("/DeleteAllUsers", verfiyAdmin, deleteAllUser);
 router.delete("/DeleteOneUser/:id", verfiyAdmin, deleteOneUser);
