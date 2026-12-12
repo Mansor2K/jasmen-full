@@ -1,6 +1,7 @@
 const User = require("../model/user");
 const Auth = require("../model/auth");
 const bcrypt = require("bcryptjs");
+const { use } = require("../routes/user");
 const mongoose = require("mongoose");
 const nodemailer = require("nodemailer");
 const auth = require("../model/auth");
@@ -206,44 +207,121 @@ const deleteOneUser = async (req, res) => {
   }
 };
 
+// Fields an admin is allowed to change through UpdateUser.
+// Anything else in the body (isAdmin, building, charging, tax, _id ...) is ignored.
+const UPDATABLE_USER_FIELDS = [
+  "userName",
+  "email",
+  "mobile",
+  "roomNumber",
+  "limit",
+  "consumption",
+  "status",
+  "reset",
+];
+
+const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
 const updateUser = async (req, res) => {
   try {
-    // Fetch the user by ID from the users table
+    const body = req.body || {};
+
+    // 1) Build a clean update object from the whitelist only
+    const updates = {};
+    for (const key of UPDATABLE_USER_FIELDS) {
+      if (body[key] !== undefined) updates[key] = body[key];
+    }
+
+    // 2) Validate types / values
+    for (const key of ["userName", "mobile"]) {
+      if (key in updates) {
+        if (typeof updates[key] !== "string" || updates[key].trim() === "") {
+          return res.status(400).json({ error: `Invalid ${key}` });
+        }
+        updates[key] = updates[key].trim();
+      }
+    }
+    if ("email" in updates) {
+      if (typeof updates.email !== "string" || !EMAIL_PATTERN.test(updates.email.trim())) {
+        return res.status(400).json({ error: "Invalid email address" });
+      }
+      updates.email = updates.email.trim();
+    }
+    if ("roomNumber" in updates) {
+      updates.roomNumber = Number(updates.roomNumber);
+      if (!Number.isFinite(updates.roomNumber)) {
+        return res.status(400).json({ error: "Invalid roomNumber" });
+      }
+    }
+    for (const key of ["limit", "consumption"]) {
+      if (key in updates) {
+        updates[key] = Number(updates[key]);
+        if (!Number.isFinite(updates[key]) || updates[key] < 0) {
+          return res.status(400).json({ error: `Invalid ${key}` });
+        }
+      }
+    }
+    for (const key of ["status", "reset"]) {
+      if (key in updates && typeof updates[key] !== "boolean") {
+        return res.status(400).json({ error: `Invalid ${key}` });
+      }
+    }
+
+    let newPasswordHash = null;
+    if (body.password !== undefined) {
+      if (typeof body.password !== "string" || body.password.length < 8) {
+        return res
+          .status(400)
+          .json({ error: "Password must be at least 8 characters" });
+      }
+      newPasswordHash = bcrypt.hashSync(body.password, bcrypt.genSaltSync(10));
+    }
+
+    // 3) Load the user and its matching auth record BEFORE changing anything
     const user = await User.findById(req.params.id);
     if (!user) {
       return res.status(404).json({ error: "User not found" });
     }
 
-    // Prepare updates for the user table
-    const updates = req.body;
-    Object.keys(updates).forEach((key) => {
-      user[key] = updates[key];
-    });
-
-    // Save updated user in the users table
-    await user.save();
-
-    // Prepare updates for the auth table
-    const authUpdates = req.body;
-    if (updates.email) authUpdates.email = updates.email;
-    if (updates.password) {
-      const salt = bcrypt.genSaltSync(10);
-      authUpdates.password = bcrypt.hashSync(updates.password, salt);
-    }
-
-    // Update the user in the auth table by email
-    const authUpdateResult = await Auth.findOneAndUpdate(
-      { SearchEmail: user.SearchEmail },
-      authUpdates,
-      { new: true }
-    );
-
-    if (!authUpdateResult) {
+    const oldSearchEmail = String(user.SearchEmail || user.email).toLowerCase();
+    const authRecord = await Auth.findOne({ SearchEmail: oldSearchEmail });
+    if (!authRecord) {
       return res.status(404).json({ error: "User not found in auth table" });
     }
 
-    // Remove sensitive fields before sending the response
-    const { __v, isAdmin, password, SearchEmail, ...other } = user._doc;
+    // 4) Email must stay unique
+    if (updates.email) {
+      const newSearchEmail = updates.email.toLowerCase();
+      if (newSearchEmail !== oldSearchEmail) {
+        const taken =
+          (await User.findOne({ _id: { $ne: user._id }, SearchEmail: newSearchEmail })) ||
+          (await Auth.findOne({ _id: { $ne: authRecord._id }, SearchEmail: newSearchEmail }));
+        if (taken) {
+          return res.status(400).json({ error: "Email is already in use" });
+        }
+      }
+    }
+
+    // 5) Apply to the User document (password is always stored hashed)
+    Object.assign(user, updates);
+    if (updates.email) user.SearchEmail = updates.email.toLowerCase();
+    if (newPasswordHash) user.password = newPasswordHash;
+    await user.save();
+
+    // 6) Keep the Auth record in sync (only the fields it actually has)
+    if (updates.userName) authRecord.userName = updates.userName;
+    if (updates.email) {
+      authRecord.email = updates.email.toLowerCase();
+      authRecord.SearchEmail = updates.email.toLowerCase();
+    }
+    if (newPasswordHash) {
+      authRecord.password = newPasswordHash;
+      authRecord.token = ""; // password changed -> end all existing sessions
+    }
+    await authRecord.save();
+
+    // 7) Never return sensitive fields
+    const { __v, isAdmin, password, SearchEmail, token, ...other } = user.toObject();
 
     res.status(200).json({
       message: "User updated successfully in both tables",

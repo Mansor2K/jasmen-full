@@ -1,121 +1,79 @@
 const auth = require("../model/auth");
 const bcrypt = require("bcryptjs");
 const jwt = require("jsonwebtoken");
-const validator = require("validator");
+const path = require("path");
 const User = require("../model/user");
-const {
-  ROLES,
-  permissionsForRole,
-  isAdminRole,
-} = require("../utils/permissions");
+const { validateToken } = require("../utils/verfy_user_token/verfy");
+const { issueSessionToken, sendLoginResponse } = require("../utils/session");
 require("dotenv").config();
 
-const buildAccessToken = (user) => {
-  const role =
-    user.role ||
-    (user.isAdmin ? ROLES.ADMIN : ROLES.CLIENT);
-  const permissions =
-    Array.isArray(user.permissions) && user.permissions.length
-      ? user.permissions
-      : permissionsForRole(role);
 
-  return jwt.sign(
-    {
-      _id: user._id,
-      isAdmin: Boolean(user.isAdmin || role !== ROLES.CLIENT),
-      role,
-      permissions,
-    },
-    process.env.kEY_ENCRYPT
-  );
-};
-
-const ensureRoleFields = async (user) => {
-  let changed = false;
-
-  if (!user.role) {
-    // Legacy admins become limited admin; seed promotes the known superadmin email.
-    user.role = user.isAdmin ? ROLES.ADMIN : ROLES.CLIENT;
-    changed = true;
-  }
-
-  if (user.isAdmin && user.role === ROLES.CLIENT) {
-    user.role = ROLES.ADMIN;
-    changed = true;
-  }
-
-  const expected = permissionsForRole(user.role, user.permissions);
-  const current = Array.isArray(user.permissions) ? user.permissions : [];
-  if (
-    user.role !== ROLES.CLIENT &&
-    (current.length === 0 ||
-      (user.role === ROLES.SUPERADMIN && current.length < expected.length))
-  ) {
-    user.permissions = expected;
-    changed = true;
-  }
-
-  if (user.role === ROLES.SUPERADMIN || user.role === ROLES.ADMIN) {
-    if (!user.isAdmin) {
-      user.isAdmin = true;
-      changed = true;
-    }
-  }
-
-  if (changed) {
-    await user.save();
-  }
-
-  return user;
-};
+// Creates an ADMIN account. The route is protected by verfiyAdmin, so only an
+// existing admin can call it. Residents are created through AddUser instead.
+// The first admin is created with: npm run create:admin
+const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 const register = async (req, res) => {
-  var salt = bcrypt.genSaltSync(10);
-  var hash = bcrypt.hashSync(req.body.password, salt);
-  const email = req.body.email;
-
-  if (!validator.isEmail(email)) {
-    return res.status(400).json({ error: "Invalid email address" });
-  }
-
-  const wantsAdmin = Boolean(req.body.isAdmin);
-  const role = wantsAdmin ? ROLES.ADMIN : ROLES.CLIENT;
-
-  const adduser = new auth({
-    email: req.body.email,
-    SearchEmail: String(req.body.email).toLowerCase(),
-    password: hash,
-    userName: req.body.userName,
-    isAdmin: wantsAdmin,
-    role,
-    permissions: permissionsForRole(role, req.body.permissions),
-    token: "",
-  });
-
   try {
-    const emailexist = await auth.findOne({ email });
+    const { userName, password } = req.body || {};
+    const rawEmail = req.body && req.body.email;
 
-    if (emailexist) {
-      return res.status(401).json("email already exist");
+    if (typeof rawEmail !== "string" || !EMAIL_PATTERN.test(rawEmail.trim())) {
+      return res.status(400).json({ error: "Invalid email address" });
     }
-    const saveduser = await adduser.save();
-    res.status(201).json(saveduser);
+    if (typeof userName !== "string" || userName.trim() === "") {
+      return res.status(400).json({ error: "userName is required" });
+    }
+    if (typeof password !== "string" || password.length < 8) {
+      return res
+        .status(400)
+        .json({ error: "Password must be at least 8 characters" });
+    }
+
+    const email = rawEmail.trim().toLowerCase();
+
+    // The email must be free in BOTH collections (login looks in Auth, then User)
+    const emailExists =
+      (await auth.findOne({ $or: [{ email }, { SearchEmail: email }] })) ||
+      (await User.findOne({ $or: [{ email }, { SearchEmail: email }] }));
+    if (emailExists) {
+      return res.status(409).json({ error: "email already exist" });
+    }
+
+    const hash = bcrypt.hashSync(password, bcrypt.genSaltSync(10));
+
+    const admin = await new auth({
+      email,
+      SearchEmail: email,
+      password: hash,
+      userName: userName.trim(),
+      isAdmin: true, // never taken from the request body
+      token: "",
+    }).save();
+
+    // Never return the password hash or token
+    res.status(201).json({
+      _id: admin._id,
+      userName: admin.userName,
+      email: admin.email,
+      isAdmin: admin.isAdmin,
+    });
   } catch (error) {
-    res.status(400).json(error);
+    res.status(400).json({ error: error.message });
   }
 };
+
 
 const login = async (req, res) => {
   try {
-    let fromAuth = true;
     let user = await auth.findOne({ email: req.body.email });
     if (!user) {
-      fromAuth = false;
       user = await User.findOne({ email: req.body.email });
 
       if (!user) {
         return res.status(404).json({ msg: "email not valid" });
       }
+
     }
 
     const isPassword = await bcrypt.compare(req.body.password, user.password);
@@ -123,79 +81,29 @@ const login = async (req, res) => {
       return res.status(401).json({ msg: "password not valid" });
     }
 
-    // Only Auth documents get role upgrades / token persistence
-    if (fromAuth) {
-      user = await ensureRoleFields(user);
-    }
+    const token = await issueSessionToken(user);
+    return sendLoginResponse(res, user, token);
 
-    let token;
-    if (user.token && user.token !== "") {
-      // Refresh claims if role/permissions changed since token was issued
-      try {
-        const decoded = jwt.verify(user.token, process.env.kEY_ENCRYPT);
-        const role = user.role || (user.isAdmin ? ROLES.ADMIN : ROLES.CLIENT);
-        const perms =
-          Array.isArray(user.permissions) && user.permissions.length
-            ? user.permissions
-            : permissionsForRole(role);
-        const sameRole = decoded.role === role;
-        const samePerms =
-          Array.isArray(decoded.permissions) &&
-          decoded.permissions.length === perms.length &&
-          decoded.permissions.every((p) => perms.includes(p));
-        if (sameRole && samePerms && decoded.isAdmin === Boolean(user.isAdmin)) {
-          token = user.token;
-        } else {
-          token = buildAccessToken(user);
-          user.token = token;
-          await user.save();
-        }
-      } catch (_) {
-        token = buildAccessToken(user);
-        user.token = token;
-        await user.save();
-      }
-    } else {
-      token = buildAccessToken(user);
-      user.token = token;
-      await user.save();
-    }
-
-    const {
-      __v,
-      password,
-      SearchEmail,
-      ...other
-    } = user._doc;
-
-    res.header("access_token", token).send({
-      role: "authenticated",
-      user: {
-        ...other,
-        token,
-        isAdmin: Boolean(other.isAdmin),
-        role: other.role || (other.isAdmin ? ROLES.ADMIN : ROLES.CLIENT),
-        permissions:
-          other.permissions ||
-          permissionsForRole(
-            other.role || (other.isAdmin ? ROLES.ADMIN : ROLES.CLIENT)
-          ),
-      },
-    });
   } catch (error) {
-    console.error("login error:", error);
     return res.status(400).json({ msg: "error in login" });
   }
 };
+
 
 const logOut = async (req, res) => {
   try {
     const { id } = req.params;
 
+    // A user may only log themselves out (admins may log out anyone)
+    if (req.user.isAdmin !== true && String(req.user._id) !== String(id)) {
+      return res.status(403).json({ message: "Not authorized" });
+    }
+
+    // Find the user by ID and update the token
     const updatedUser = await auth.findByIdAndUpdate(
       id,
       { token: "" },
-      { new: true }
+      { new: true } // Returns the updated document
     );
 
     if (!updatedUser) {
@@ -216,28 +124,25 @@ const verfiyUser = async (req, res) => {
   }
 
   try {
+    // Signature + expiry + must match the token stored for the account
+    const session = await validateToken(token);
+    if (!session) {
+      return res.status(401).json({ role: "not authenticated" });
+    }
+
     const user = await auth.findOne({ token });
 
     if (!user) {
       return res.status(404).json({ role: "not authenticated" });
     }
+    const { __v, updatedAt, isAdmin, password, ...other } = user._doc;
 
-    await ensureRoleFields(user);
-
-    const { __v, updatedAt, password, SearchEmail, ...other } = user._doc;
-
-    res.status(200).json({
-      role: "authenticated",
-      other: {
-        ...other,
-        isAdmin: Boolean(other.isAdmin),
-        adminRole: other.role,
-        permissions: other.permissions || [],
-      },
-    });
+    res.status(200).json({ role: "authenticated", other });
   } catch (error) {
     res.status(500).json({ message: "Internal server error", error });
   }
 };
 
-module.exports = { login, register, logOut, verfiyUser, buildAccessToken };
+
+
+module.exports = { login, register, logOut, verfiyUser };
