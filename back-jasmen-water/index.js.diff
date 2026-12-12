@@ -1,0 +1,170 @@
+--- /tmp/index.orig.js	2026-11-25 02:10:34.061002030 +0000
++++ back-jasmen-water/index.js	2026-11-25 02:10:34.106339729 +0000
+@@ -17,6 +17,9 @@
+ const building = require("./routes/building");
+ const consumption = require("./routes/consumption");
+ const User = require("./model/user");
++const Auth = require("./model/auth");
++const jwt = require("jsonwebtoken");
++const mongoose = require("mongoose");
+ const Consumption = require("./model/consumption");
+ const RealTimeReading = require("./model/realTimeReading");
+ const { applyMiddlewares } = require("./middelwere/middelWares");
+@@ -321,10 +324,56 @@
+ // Start the daily processing scheduler
+ scheduleDailyProcessing();
+ 
++// ---------------------------------------------------------------
++// Socket.io authentication: every connection must carry a valid JWT
++// (sent by the client as socket.handshake.auth.token).
++// ---------------------------------------------------------------
++io.use(async (socket, next) => {
++  try {
++    const token = socket.handshake.auth && socket.handshake.auth.token;
++    if (!token) return next(new Error("Authentication required"));
++
++    const decoded = jwt.verify(token, process.env.kEY_ENCRYPT);
++    socket.data.isAdmin = decoded.isAdmin === true;
++
++    if (!socket.data.isAdmin) {
++      // The JWT carries the Auth document id; the MQTT/rooms use the User id.
++      const authDoc = await Auth.findById(decoded._id).select("email").lean();
++      if (!authDoc) return next(new Error("Account not found"));
++
++      const userDoc = await User.findOne({
++        $or: [
++          { email: authDoc.email },
++          { SearchEmail: String(authDoc.email).toLowerCase() },
++        ],
++      })
++        .select("_id")
++        .lean();
++      if (!userDoc) return next(new Error("Account not found"));
++
++      socket.data.userDocId = String(userDoc._id);
++    }
++
++    next();
++  } catch (error) {
++    next(new Error("Invalid token"));
++  }
++});
++
++const isValidId = (id) =>
++  typeof id === "string" && mongoose.Types.ObjectId.isValid(id);
++
+ io.on("connection", (socket) => {
+-  console.log("New admin connected");
++  console.log(`Socket connected (${socket.data.isAdmin ? "admin" : "client"})`);
++
++  // Admins may watch any user; clients only ever watch themselves.
++  socket.on("viewUserProfile", (requestedUserId) => {
++    const userId = socket.data.isAdmin
++      ? requestedUserId
++      : socket.data.userDocId;
++
++    if (!isValidId(userId)) return;
+ 
+-  socket.on("viewUserProfile", (userId) => {
+     socket.join(userId);
+ 
+     if (userConsumptionData[userId]) {
+@@ -334,41 +383,71 @@
+     }
+   });
+ 
+-  const publishToMqttByUserId = (data) => {
+-    const { userId } = data;
+-    if (!userId) {
+-      console.error("userId is required in the data:", data);
+-      return;
+-    }
+-
+-    const specificUserTopic = `WaterApp/Data/${userId}`;
+-    const dataString = JSON.stringify(data);
+-
+-    client.publish(specificUserTopic, dataString, (err) => {
+-      if (err) {
+-        console.error(`Failed to publish message to topic ${specificUserTopic}:`, err);
+-      } else {
+-        console.log(`Message sent to topic ${specificUserTopic}:`, dataString);
++  // Publishes ONLY whitelisted, type-checked fields to the device topic.
++  const publishCommand = (payload) => {
++    client.publish(
++      `WaterApp/Data/${payload.userId}`,
++      JSON.stringify(payload),
++      (err) => {
++        if (err) {
++          console.error(`Failed to publish command for ${payload.userId}:`, err);
++        }
+       }
+-    });
++    );
+   };
+ 
+-  socket.on("SendInitialLimit", (data) => {
+-    publishToMqttByUserId(data);
+-  });
+-
+-  socket.on("SendStatusClose", (data) => {
+-    publishToMqttByUserId(data);
+-  });
++  // Control commands are admin-only.
++  const adminOnly = (handler) => (data) => {
++    if (!socket.data.isAdmin) {
++      socket.emit("commandError", { error: "Not authorized" });
++      return;
++    }
++    if (!data || !isValidId(data.userId)) {
++      socket.emit("commandError", { error: "Invalid userId" });
++      return;
++    }
++    const payload = handler(data);
++    if (!payload) {
++      socket.emit("commandError", { error: "Invalid command data" });
++      return;
++    }
++    publishCommand(payload);
++  };
+ 
+-  socket.on("SendInitialReset", (data) => {
+-    publishToMqttByUserId(data);
+-  });
++  socket.on(
++    "SendInitialLimit",
++    adminOnly((d) =>
++      typeof d.state === "boolean" &&
++      typeof d.limit === "number" &&
++      Number.isFinite(d.limit) &&
++      d.limit >= 0
++        ? { userId: d.userId, state: d.state, limit: d.limit }
++        : null
++    )
++  );
++
++  socket.on(
++    "SendStatusClose",
++    adminOnly((d) =>
++      typeof d.state === "boolean"
++        ? { userId: d.userId, state: d.state }
++        : null
++    )
++  );
++
++  socket.on(
++    "SendInitialReset",
++    adminOnly((d) =>
++      typeof d.reset === "boolean"
++        ? { userId: d.userId, reset: d.reset }
++        : null
++    )
++  );
+ 
+   socket.emit("hello", "Socket connected successfully");
+ 
+   socket.on("disconnect", () => {
+-    console.log("Admin disconnected");
++    console.log("Socket disconnected");
+   });
+ });
+ 

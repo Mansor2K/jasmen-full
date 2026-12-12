@@ -4,8 +4,10 @@ const express = require("express");
 const http = require("http");
 const https = require("https");
 const fs = require("fs");
-const path = require("path");
-const mongoose = require("mongoose");
+const cors = require("cors");
+const mongoSanitize = require("express-mongo-sanitize");
+const xss = require("xss-clean");
+const bodyparser = require("body-parser");
 const mqtt = require("mqtt");
 const socketIo = require("socket.io");
 const { sendEmail } = require("./utils/nodeMailr");
@@ -14,59 +16,53 @@ const user = require("./routes/user");
 const setting = require("./routes/setting");
 const building = require("./routes/building");
 const consumption = require("./routes/consumption");
-const adminRoutes = require("./routes/admin");
 const User = require("./model/user");
+const Auth = require("./model/auth");
+const { validateToken } = require("./utils/verfy_user_token/verfy");
+const jwt = require("jsonwebtoken");
+const mongoose = require("mongoose");
 const Consumption = require("./model/consumption");
 const RealTimeReading = require("./model/realTimeReading");
-const { applyMiddlewares, parseOrigins } = require("./middelwere/middelWares");
-const { runFullSeed } = require("./scripts/seedData");
+const { applyMiddlewares } = require("./middelwere/middelWares");
+const { runDailyLeakPrediction } = require("./utils/leakPipeline");
 
 const app = express();
+app.use(bodyparser.json());
 applyMiddlewares(app);
 
-// Health check for Railway / load balancers
-app.get("/health", (_req, res) => {
-  res.status(200).json({
-    status: "ok",
-    env: process.env.NODE_ENV || "development",
-    uptime: process.uptime(),
-  });
-});
-
 let server;
+let credentials = null;
 
-// Railway / most PaaS terminate TLS at the edge — use HTTP by default.
-// Set ENABLE_HTTPS=true + SSL_* paths only if you manage certs yourself (e.g. VPS).
-if (process.env.ENABLE_HTTPS === "true") {
+if (process.env.NODE_ENV === 'production') {
+
   try {
-    const keyPath =
-      process.env.SSL_KEY_PATH ||
-      "/etc/letsencrypt/live/jasminewaterflow.com/privkey.pem";
-    const certPath =
-      process.env.SSL_CERT_PATH ||
-      "/etc/letsencrypt/live/jasminewaterflow.com/cert.pem";
-    const caPath =
-      process.env.SSL_CA_PATH ||
-      "/etc/letsencrypt/live/jasminewaterflow.com/chain.pem";
+    const privateKey = fs.readFileSync("/etc/letsencrypt/live/jasminewaterflow.com/privkey.pem", "utf8");
+    const certificate = fs.readFileSync("/etc/letsencrypt/live/jasminewaterflow.com/cert.pem", "utf8");
+    const ca = fs.readFileSync("/etc/letsencrypt/live/jasminewaterflow.com/chain.pem", "utf8");
 
-    const credentials = {
-      key: fs.readFileSync(keyPath, "utf8"),
-      cert: fs.readFileSync(certPath, "utf8"),
-      ca: fs.readFileSync(caPath, "utf8"),
+    credentials = {
+      key: privateKey,
+      cert: certificate,
+      ca: ca,
     };
 
+    // Create HTTPS server using credentials
     server = https.createServer(credentials, app);
-    console.log("HTTPS server created (ENABLE_HTTPS=true)");
+    console.log("HTTPS server created for production");
   } catch (error) {
-    console.error("Failed to load SSL certificates, falling back to HTTP:", error.message);
+    console.error("Failed to load SSL certificates, falling back to HTTP:", error);
     server = http.createServer(app);
   }
 } else {
+  // Create HTTP server for development
   server = http.createServer(app);
-  console.log("HTTP server created (TLS handled by platform edge)");
+  console.log("HTTP server created for development");
 }
 
-const corsOrigins = parseOrigins();
+// Configure CORS origins based on environment
+const corsOrigins = process.env.NODE_ENV === 'production' 
+  ? ["https://jasminewaterflow.com", "https://front-jasmen-water.vercel.app"]
+  : ["http://localhost:5173", "http://localhost:3000"];
 
 const io = socketIo(server, {
   cors: {
@@ -76,15 +72,44 @@ const io = socketIo(server, {
   },
 });
 
-const waterAppTopic = process.env.MQTT_TOPIC || "WaterApp/Data/+";
-const mqttServer = (process.env.MQTT_URL || "").trim();
-const mqttEnabled = Boolean(mqttServer);
 
-let client = null;
+const waterAppTopic = "WaterApp/Data/+";
+const mqttServer = process.env.NODE_ENV === 'production' 
+  ? "mqtts://jasminewaterflow.com:8883"
+  : "mqtts://jasminewaterflow.com:8883";
+
+const mqttOptions = process.env.NODE_ENV === 'production' 
+  ? {
+      username: "waterapp",
+      password: "waterapp@",
+      rejectUnauthorized: false,
+    }
+  : {
+      username: "waterapp",
+      password: "waterapp@",
+      port: 8883,
+      rejectUnauthorized: false,
+    };
+
+
+const client = mqtt.connect(mqttServer, mqttOptions);
+
+client.on("connect", () => {
+  console.log("Connected to MQTT broker over mqtts");
+  client.subscribe(waterAppTopic, (err) => {
+    if (err) {
+      console.error("Failed to subscribe to topic:", waterAppTopic);
+    } else {
+      console.log("Subscribed to topic with wildcard:", waterAppTopic);
+    }
+  });
+});
+
+
 let userConsumptionData = {};
 
-const handleMqttMessage = async (topic, message) => {
-  const userId = topic.split("/")[2];
+client.on("message", async (topic, message) => {
+  const userId = topic.split("/")[2]; 
 
   if (!userId) {
     console.error("Invalid topic, userId not found:", topic);
@@ -113,6 +138,7 @@ const handleMqttMessage = async (topic, message) => {
   io.to(userId).emit("userConsumptionUpdate", userConsumptionData[userId]);
 
   try {
+    // Update user with current consumption data
     const updatedUser = await User.findByIdAndUpdate(
       userId,
       {
@@ -128,6 +154,7 @@ const handleMqttMessage = async (topic, message) => {
     if (updatedUser) {
       console.log(`User ${userId} updated successfully`);
 
+      // Save real-time reading for daily processing
       const realTimeReading = new RealTimeReading({
         userId: userId,
         consumption: data.consumption,
@@ -141,6 +168,7 @@ const handleMqttMessage = async (topic, message) => {
       await realTimeReading.save();
       console.log(`Real-time reading saved for user ${userId}`);
 
+      // Send email notification for high consumption
       const tolerance = 0.01;
       if (
         Math.abs(data.consumption - 80) < tolerance ||
@@ -161,101 +189,64 @@ const handleMqttMessage = async (topic, message) => {
   } catch (error) {
     console.error("Failed to update user and save real-time reading:", error);
   }
-};
+});
 
-if (mqttEnabled) {
-  const mqttOptions = {
-    rejectUnauthorized: process.env.MQTT_REJECT_UNAUTHORIZED === "true",
-  };
-
-  if (process.env.MQTT_USER) mqttOptions.username = process.env.MQTT_USER;
-  if (process.env.MQTT_PASS) mqttOptions.password = process.env.MQTT_PASS;
-  if (process.env.MQTT_PORT) mqttOptions.port = Number(process.env.MQTT_PORT);
-
-  client = mqtt.connect(mqttServer, mqttOptions);
-
-  client.on("connect", () => {
-    console.log("Connected to MQTT broker:", mqttServer);
-    client.subscribe(waterAppTopic, (err) => {
-      if (err) {
-        console.error("Failed to subscribe to topic:", waterAppTopic);
-      } else {
-        console.log("Subscribed to topic:", waterAppTopic);
-      }
-    });
-  });
-
-  client.on("error", (err) => {
-    console.error("MQTT connection error:", err.message);
-  });
-
-  client.on("close", () => {
-    console.warn("MQTT connection closed");
-  });
-
-  client.on("message", handleMqttMessage);
-} else {
-  console.warn(
-    "MQTT_URL is not set — API/Socket.IO will run, but live meter data is disabled. Set MQTT_URL when you have a broker."
-  );
-}
-
+// Daily consumption processing function
 const processDailyConsumption = async () => {
   try {
     console.log("Starting daily consumption processing...");
-
+    
+    // Get yesterday's date (since we process at midnight for the previous day)
     const yesterday = new Date();
     yesterday.setDate(yesterday.getDate() - 1);
     yesterday.setHours(0, 0, 0, 0);
-
+    
     const today = new Date();
     today.setHours(0, 0, 0, 0);
-
-    const users = await User.find({}, "_id");
-
+    
+    // Get all users
+    const users = await User.find({}, '_id');
+    
     for (const user of users) {
       try {
+        // Get all real-time readings for this user from yesterday
         const readings = await RealTimeReading.find({
           userId: user._id,
           readingTime: {
             $gte: yesterday,
-            $lt: today,
-          },
+            $lt: today
+          }
         }).sort({ readingTime: 1 });
-
+        
         if (readings.length === 0) {
-          console.log(
-            `No readings found for user ${user._id} on ${yesterday.toDateString()}`
-          );
+          console.log(`No readings found for user ${user._id} on ${yesterday.toDateString()}`);
           continue;
         }
-
-        const consumptions = readings.map((r) => r.consumption);
-        const flowRates = readings.map((r) => r.flowRate);
-
-        const dailyConsumption =
-          Math.max(...consumptions) - Math.min(...consumptions);
+        
+        // Calculate daily statistics
+        const consumptions = readings.map(r => r.consumption);
+        const flowRates = readings.map(r => r.flowRate);
+        
+        const dailyConsumption = Math.max(...consumptions) - Math.min(...consumptions);
         const maxConsumption = Math.max(...consumptions);
         const minConsumption = Math.min(...consumptions);
-        const avgConsumption =
-          consumptions.reduce((a, b) => a + b, 0) / consumptions.length;
-
+        const avgConsumption = consumptions.reduce((a, b) => a + b, 0) / consumptions.length;
+        
         const maxFlowRate = Math.max(...flowRates);
         const minFlowRate = Math.min(...flowRates);
-        const avgFlowRate =
-          flowRates.reduce((a, b) => a + b, 0) / flowRates.length;
-
-        const resetCount = readings.filter((r) => r.reset).length;
-        const statusChanges = readings.filter(
-          (r, i) => i > 0 && r.state !== readings[i - 1].state
-        ).length;
-
+        const avgFlowRate = flowRates.reduce((a, b) => a + b, 0) / flowRates.length;
+        
+        const resetCount = readings.filter(r => r.reset).length;
+        const statusChanges = readings.filter((r, i) => i > 0 && r.state !== readings[i-1].state).length;
+        
+        // Check if daily consumption record already exists
         const existingConsumption = await Consumption.findOne({
           userId: user._id,
-          date: yesterday,
+          date: yesterday
         });
-
+        
         if (existingConsumption) {
+          // Update existing record
           await Consumption.findByIdAndUpdate(existingConsumption._id, {
             dailyConsumption,
             maxConsumption,
@@ -267,12 +258,11 @@ const processDailyConsumption = async () => {
             consumptionLimit: readings[0].consumptionLimit,
             totalReadings: readings.length,
             resetCount,
-            statusChanges,
+            statusChanges
           });
-          console.log(
-            `Updated daily consumption for user ${user._id} on ${yesterday.toDateString()}`
-          );
+          console.log(`Updated daily consumption for user ${user._id} on ${yesterday.toDateString()}`);
         } else {
+          
           const dailyConsumptionRecord = new Consumption({
             userId: user._id,
             date: yesterday,
@@ -286,59 +276,110 @@ const processDailyConsumption = async () => {
             consumptionLimit: readings[0].consumptionLimit,
             totalReadings: readings.length,
             resetCount,
-            statusChanges,
+            statusChanges
           });
-
+          
           await dailyConsumptionRecord.save();
-          console.log(
-            `Created daily consumption record for user ${user._id} on ${yesterday.toDateString()}`
-          );
+          console.log(`Created daily consumption record for user ${user._id} on ${yesterday.toDateString()}`);
         }
+        
+        // Build the 5-minute grid and classify leaks BEFORE the raw readings are deleted
+        // (never throws; stores the grid even if the Python service is down)
+        await runDailyLeakPrediction({ userId: user._id, dayStart: yesterday, readings });
 
+        // Delete processed real-time readings after saving to Consumption
         const deleteResult = await RealTimeReading.deleteMany({
           userId: user._id,
           readingTime: {
             $gte: yesterday,
-            $lt: today,
-          },
+            $lt: today
+          }
         });
-        console.log(
-          `Deleted ${deleteResult.deletedCount} real-time readings for user ${user._id} after processing ${yesterday.toDateString()}`
-        );
+        console.log(`Deleted ${deleteResult.deletedCount} real-time readings for user ${user._id} after processing ${yesterday.toDateString()}`);
+        
       } catch (userError) {
         console.error(`Error processing user ${user._id}:`, userError);
       }
     }
-
+    
     console.log("Daily consumption processing completed successfully");
   } catch (error) {
     console.error("Error in daily consumption processing:", error);
   }
 };
 
+// Schedule daily consumption processing at midnight
 const scheduleDailyProcessing = () => {
   const now = new Date();
   const midnight = new Date();
   midnight.setHours(24, 0, 0, 0);
-
+  
   const msUntilMidnight = midnight.getTime() - now.getTime();
-
-  console.log(
-    `Next daily consumption processing scheduled for: ${midnight.toISOString()}`
-  );
-
+  
+  console.log(`Next daily consumption processing scheduled for: ${midnight.toISOString()}`);
+  
+  // Set timeout for next midnight
   setTimeout(() => {
     processDailyConsumption();
+    
+    // Schedule for every 24 hours after that
     setInterval(processDailyConsumption, 24 * 60 * 60 * 1000);
   }, msUntilMidnight);
 };
 
+// Start the daily processing scheduler
 scheduleDailyProcessing();
 
-io.on("connection", (socket) => {
-  console.log("New admin connected");
+// ---------------------------------------------------------------
+// Socket.io authentication: every connection must carry a valid JWT
+// (sent by the client as socket.handshake.auth.token).
+// ---------------------------------------------------------------
+io.use(async (socket, next) => {
+  try {
+    const token = socket.handshake.auth && socket.handshake.auth.token;
+    if (!token) return next(new Error("Authentication required"));
 
-  socket.on("viewUserProfile", (userId) => {
+    // Same full validation as the REST middleware (signature, expiry, stored token)
+    const session = await validateToken(token);
+    if (!session) return next(new Error("Invalid token"));
+
+    socket.data.isAdmin = session.decoded.isAdmin === true;
+
+    if (!socket.data.isAdmin) {
+      // The JWT carries the Auth document id; the MQTT/rooms use the User id.
+      const userDoc = await User.findOne({
+        $or: [
+          { email: session.email },
+          { SearchEmail: String(session.email).toLowerCase() },
+        ],
+      })
+        .select("_id")
+        .lean();
+      if (!userDoc) return next(new Error("Account not found"));
+
+      socket.data.userDocId = String(userDoc._id);
+    }
+
+    next();
+  } catch (error) {
+    next(new Error("Invalid token"));
+  }
+});
+
+const isValidId = (id) =>
+  typeof id === "string" && mongoose.Types.ObjectId.isValid(id);
+
+io.on("connection", (socket) => {
+  console.log(`Socket connected (${socket.data.isAdmin ? "admin" : "client"})`);
+
+  // Admins may watch any user; clients only ever watch themselves.
+  socket.on("viewUserProfile", (requestedUserId) => {
+    const userId = socket.data.isAdmin
+      ? requestedUserId
+      : socket.data.userDocId;
+
+    if (!isValidId(userId)) return;
+
     socket.join(userId);
 
     if (userConsumptionData[userId]) {
@@ -348,153 +389,89 @@ io.on("connection", (socket) => {
     }
   });
 
-  const publishToMqttByUserId = (data) => {
-    const { userId } = data;
-    if (!userId) {
-      console.error("userId is required in the data:", data);
-      return;
-    }
-
-    if (!client || !client.connected) {
-      console.warn("MQTT not connected — cannot publish for user:", userId);
-      return;
-    }
-
-    const specificUserTopic = `WaterApp/Data/${userId}`;
-    const dataString = JSON.stringify(data);
-
-    client.publish(specificUserTopic, dataString, (err) => {
-      if (err) {
-        console.error(
-          `Failed to publish message to topic ${specificUserTopic}:`,
-          err
-        );
-      } else {
-        console.log(`Message sent to topic ${specificUserTopic}:`, dataString);
+  // Publishes ONLY whitelisted, type-checked fields to the device topic.
+  const publishCommand = (payload) => {
+    client.publish(
+      `WaterApp/Data/${payload.userId}`,
+      JSON.stringify(payload),
+      (err) => {
+        if (err) {
+          console.error(`Failed to publish command for ${payload.userId}:`, err);
+        }
       }
-    });
+    );
   };
 
-  socket.on("SendInitialLimit", (data) => {
-    publishToMqttByUserId(data);
-  });
+  // Control commands are admin-only.
+  const adminOnly = (handler) => (data) => {
+    if (!socket.data.isAdmin) {
+      socket.emit("commandError", { error: "Not authorized" });
+      return;
+    }
+    if (!data || !isValidId(data.userId)) {
+      socket.emit("commandError", { error: "Invalid userId" });
+      return;
+    }
+    const payload = handler(data);
+    if (!payload) {
+      socket.emit("commandError", { error: "Invalid command data" });
+      return;
+    }
+    publishCommand(payload);
+  };
 
-  socket.on("SendStatusClose", (data) => {
-    publishToMqttByUserId(data);
-  });
+  socket.on(
+    "SendInitialLimit",
+    adminOnly((d) =>
+      typeof d.state === "boolean" &&
+      typeof d.limit === "number" &&
+      Number.isFinite(d.limit) &&
+      d.limit >= 0
+        ? { userId: d.userId, state: d.state, limit: d.limit }
+        : null
+    )
+  );
 
-  socket.on("SendInitialReset", (data) => {
-    publishToMqttByUserId(data);
-  });
+  socket.on(
+    "SendStatusClose",
+    adminOnly((d) =>
+      typeof d.state === "boolean"
+        ? { userId: d.userId, state: d.state }
+        : null
+    )
+  );
+
+  socket.on(
+    "SendInitialReset",
+    adminOnly((d) =>
+      typeof d.reset === "boolean"
+        ? { userId: d.userId, reset: d.reset }
+        : null
+    )
+  );
 
   socket.emit("hello", "Socket connected successfully");
 
   socket.on("disconnect", () => {
-    console.log("Admin disconnected");
+    console.log("Socket disconnected");
   });
 });
+
 
 app.use("/auth/v1", auth);
 app.use("/user/v1", user);
 app.use("/setting/v1", setting);
 app.use("/building/v1", building);
 app.use("/consumption/v1", consumption);
-app.use("/admin/v1", adminRoutes);
 
-const uploadsDir = process.env.UPLOADS_DIR
-  ? path.resolve(process.env.UPLOADS_DIR)
-  : path.join(process.cwd(), "uploads");
+// Serve uploaded files
+app.use('/uploads', express.static('uploads'));
 
-if (!fs.existsSync(uploadsDir)) {
-  fs.mkdirSync(uploadsDir, { recursive: true });
-}
 
-app.use("/uploads", express.static(uploadsDir));
+const PORT = process.env.PORT || (process.env.NODE_ENV === 'production' ? 5000 : 3000);
+const protocol = process.env.NODE_ENV === 'production' ? 'HTTPS' : 'HTTP';
 
-const PORT = process.env.PORT || 3000;
-
-// Auto-seed on start (default ON). Runs FULL relational seed (accounts,
-// buildings, settings, consumption, realtime). Idempotent — safe every boot.
-// Set SEED_ON_START=false to disable. SEED_FORCE_RELATED=true rewrites related rows.
-const shouldSeedOnStart = process.env.SEED_ON_START !== "false";
-
-const waitForMongo = async () => {
-  if (mongoose.connection.readyState === 1) return;
-  await Promise.race([
-    mongoose.connection.asPromise(),
-    new Promise((_, reject) =>
-      setTimeout(() => reject(new Error("MongoDB connection timeout")), 45000)
-    ),
-  ]);
-};
-
-const runStartupSeed = async () => {
-  await runFullSeed({
-    quiet: false,
-    enrichExisting: true,
-    forceRelated: process.env.SEED_FORCE_RELATED === "true",
-  });
-};
-
-// Protected one-shot full seed for remote DBs (Railway) when local Atlas IP is blocked.
-// POST /admin/seed-full  header: x-seed-secret: <SEED_SECRET>
-app.post("/admin/seed-full", async (req, res) => {
-  const secret = process.env.SEED_SECRET;
-  if (!secret || req.headers["x-seed-secret"] !== secret) {
-    return res.status(401).json({ error: "Unauthorized" });
-  }
-  try {
-    await waitForMongo();
-    const forceRelated =
-      req.query.force === "1" || process.env.SEED_FORCE_RELATED === "true";
-    const result = await runFullSeed({
-      quiet: true,
-      enrichExisting: true,
-      forceRelated,
-      resetPasswords: req.query.resetPasswords === "1",
-    });
-    return res.status(200).json({
-      ok: true,
-      users: result.userCount,
-      buildings: result.buildingCount,
-      consumptionCreated: result.consumption?.created ?? 0,
-      realtimeCreated: result.realtime?.created ?? 0,
-      admin: result.accounts?.admin?.email,
-    });
-  } catch (error) {
-    console.error("Remote full seed failed:", error);
-    return res.status(500).json({ error: error.message || "Seed failed" });
-  }
+server.listen(PORT, () => {
+  console.log(`${protocol} server is running on port ${PORT}`);
+  console.log(`Environment: ${process.env.NODE_ENV || 'development'}`);
 });
-
-const startServer = async () => {
-  try {
-    await waitForMongo();
-    console.log("MongoDB ready");
-
-    if (shouldSeedOnStart) {
-      try {
-        await runStartupSeed();
-      } catch (seedErr) {
-        console.error("Seed on start failed (server will still run):", seedErr.message);
-      }
-    } else {
-      console.log("SEED_ON_START=false — skipping automatic seed");
-    }
-  } catch (err) {
-    console.error("MongoDB not ready:", err.message);
-    console.error(
-      "Fix: Atlas → Connect → Drivers → copy a NEW mongodb+srv URL into Railway MONGO_URL. " +
-        "ENOTFOUND means the cluster hostname is wrong or the cluster was deleted."
-    );
-  }
-
-  server.listen(PORT, "0.0.0.0", () => {
-    console.log(`Server is running on port ${PORT}`);
-    console.log(`Environment: ${process.env.NODE_ENV || "development"}`);
-    console.log(`Uploads directory: ${uploadsDir}`);
-    console.log(`CORS origins: ${corsOrigins.join(", ") || "(none set)"}`);
-  });
-};
-
-startServer();
