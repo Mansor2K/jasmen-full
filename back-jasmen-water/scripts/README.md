@@ -1,54 +1,8 @@
-# Database Scripts
+# Consumption Data Scripts
 
-Scripts for seeding and cleaning data so admins can start using the project quickly.
+This directory contains scripts for seeding and cleaning up consumption data for testing purposes.
 
 ## Scripts
-
-### 0. Starter seed — accounts, buildings, settings (`seed.js`)
-
-Creates everything needed for a first login:
-
-| Type | Email | Default password |
-|---|---|---|
-| **Admin** | `admin@jasmen.com` | `Admin@123456` |
-| Client 1 | `client1@jasmen.com` | `Client@123456` |
-| Client 2 | `client2@jasmen.com` | `Client@123456` |
-| Client 3 | `client3@jasmen.com` | `Client@123456` |
-| Client 4 | `client4@jasmen.com` | `Client@123456` |
-
-See also `ACCOUNTS.md` in the backend root.
-
-Also creates:
-- Buildings `JSM-A` (Jasmen Tower A) and `JSM-B` (Jasmen Tower B)
-- Default app settings (WhatsApp, meter price, social links)
-
-**Safe to re-run** — existing emails / building codes are skipped.
-
-```bash
-# From back-jasmen-water/
-npm run seed
-
-# Optional: overwrite settings document
-npm run seed -- --force-settings
-```
-
-Override credentials with env vars:
-
-```bash
-# Windows PowerShell
-$env:SEED_ADMIN_EMAIL="you@company.com"
-$env:SEED_ADMIN_PASSWORD="YourStrongPass!"
-$env:SEED_CLIENT_PASSWORD="ClientPass!"
-npm run seed
-```
-
-After seeding, log in as **admin** on the frontend. Optionally add chart demo data:
-
-```bash
-npm run seed:consumption
-```
-
----
 
 ### 1. Seed Consumption Data (`seedConsumptionData.js`)
 
