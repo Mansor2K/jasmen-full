@@ -1,0 +1,116 @@
+--- /tmp/verfy.orig.js	2026-11-25 02:23:54.136285174 +0000
++++ utils/verfy_user_token/verfy.js	2026-11-25 02:23:54.139887283 +0000
+@@ -1,45 +1,72 @@
+-const jwt =require('jsonwebtoken');
+-const User = require('../../model/auth');
+-
+-
+-const verfiyToken=(req,res,next)=>{
+-    const token =req.header('access_token');
+-
+-     if(!token){
+-    return res.status(400).json('access denied'); 
+-     }
+-try {
+-    const verfied=jwt.verify(token, process.env.kEY_ENCRYPT);
+-    req.user=verfied;
+-    next();
+-} catch (error) {
+-   return res.status(401).json('invalid token');
+-    
+-}
+-    
+-}
+-
+-
+-const verfiyUser=(req,res,next)=>{
+-    verfiyToken(req,res,()=>{
+-        if(req.user._id ==  req.user._id || req.user.isAdmin){
+-            next();
+-        }else{
+-            res.status(402).json("you are  not autherized");
++const jwt = require('jsonwebtoken');
++const Auth = require('../../model/auth');
++const User = require('../../model/user');
++
++const verfiyToken = (req, res, next) => {
++    const token = req.header('access_token');
++
++    if (!token) {
++        return res.status(400).json('access denied');
++    }
++    try {
++        const verfied = jwt.verify(token, process.env.kEY_ENCRYPT);
++        req.user = verfied;
++        next();
++    } catch (error) {
++        return res.status(401).json('invalid token');
++    }
++};
++
++// The JWT carries the *Auth* document id, while most resources are keyed by
++// the *User* document id. Both belong to the same person (linked by email),
++// so a non-admin is allowed to access either of the two ids, and nothing else.
++const getOwnIds = async (authId) => {
++    const ids = [String(authId)];
++
++    const authDoc = await Auth.findById(authId).select('email').lean();
++    if (authDoc) {
++        const userDoc = await User.findOne({
++            $or: [
++                { email: authDoc.email },
++                { SearchEmail: String(authDoc.email).toLowerCase() },
++            ],
++        })
++            .select('_id')
++            .lean();
++        if (userDoc) ids.push(String(userDoc._id));
++    }
++    return ids;
++};
++
++// Admin: any resource. Regular user: only their own resource.
++const verfiyUser = (req, res, next) => {
++    verfiyToken(req, res, async () => {
++        try {
++            if (req.user.isAdmin === true) return next();
++
++            const requestedId = String(req.params.id || req.params.userId || '');
++            if (!requestedId) {
++                return res.status(403).json('you are not authorized');
++            }
++
++            const ownIds = await getOwnIds(req.user._id);
++            if (ownIds.includes(requestedId)) return next();
++
++            return res.status(403).json('you are not authorized');
++        } catch (error) {
++            return res.status(403).json('you are not authorized');
+         }
+-    })
+-}
+-
++    });
++};
+ 
+-const verfiyAdmin=(req,res,next)=>{
+-    verfiyToken(req,res,()=>{
+-        if(req.user.isAdmin===true){
++const verfiyAdmin = (req, res, next) => {
++    verfiyToken(req, res, () => {
++        if (req.user.isAdmin === true) {
+             next();
+-        }else{
+-            res.status(403).json("you are  not autherized as admin");
++        } else {
++            res.status(403).json('you are not authorized as admin');
+         }
+-    })
+-}
+-
++    });
++};
+ 
+-module.exports={verfiyUser,verfiyToken,verfiyAdmin}
+\ No newline at end of file
++module.exports = { verfiyUser, verfiyToken, verfiyAdmin };
